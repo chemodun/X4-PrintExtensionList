@@ -50,6 +50,13 @@ Install and enable the extension. On the next game start look in the debug log f
 [/list]
 [size=130][u]Changelog[/u][/size]
 
+[size=125][u][Unreleased][/u][/size]
+[list]
+[*] Fixed
+[list]
+[*] On the native Linux build of 8.00 the report is written as plain [b][General][/b] lines, no longer as [b]=ERROR=[/b] lines
+[/list]
+[/list]
 [size=125][u][1.03] - 2026-11-17[/u][/size]
 [list]
 [*] Added
