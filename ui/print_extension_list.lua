@@ -299,6 +299,7 @@ end
 -- Character count (not byte count) of a string, so names/authors with accented or
 -- non-Latin UTF-8 characters don't get over-counted relative to their on-screen width.
 -- Falls back to byte length if the string isn't valid UTF-8.
+---@return integer
 local function displayLength(str)
   return utf8.len(str) or #str
 end
@@ -322,6 +323,7 @@ end
 
 -- Right-pads by display (character) length, since string.format's "%-Ns" pads by byte
 -- length and would under-pad any value containing multi-byte UTF-8 characters.
+---@param width integer
 local function padRight(value, width)
   local str = tostring(value or "")
   local pad = width - displayLength(str)
@@ -332,6 +334,7 @@ local function padRight(value, width)
 end
 
 -- Left-pads by display (character) length - the right-aligned counterpart to padRight().
+---@param width integer
 local function padLeft(value, width)
   local str = tostring(value or "")
   local pad = width - displayLength(str)
@@ -416,6 +419,9 @@ local function gameDataRows()
   -- the exact executable: tells the Steam, GOG and Linux builds of one version apart
   if engine == nil then locate() end
   addSetting(rows, "Executable", engine and engine.image or nil)
+
+  local protected = safeCall(GetUISafeModeOption)
+  addSetting(rows, "Protected UI Mode", protected ~= nil and (protected and "On" or "Off") or nil)
 
   local resolution = safeCall(GetResolutionOption)
   addSetting(rows, "Resolution", resolution and sizeText(resolution.width, resolution.height))

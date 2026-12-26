@@ -5,6 +5,7 @@
 - Mod developers can include this as a dependency, allowing users to easily export their mod list to the debug log.
 - On UI startup, writes a report to the debug log containing:
   - Game version, platform (operating system, processor architecture) and the identifier of the exact game executable, which tells the Steam, GOG and Linux builds of one version apart.
+  - Whether Protected UI Mode is on or off.
   - Current screen resolution and the UI settings that affect menu layout: UI scale and menu width options, the engine UI scale values, and the Helper view size, `uiScale` and `scaleX`/`scaleY` results.
   - Every enabled DLC (id, name, version, date, location and other fields).
   - Every enabled extension/mod (id, name, author, source, version, date, location and other fields).
@@ -48,6 +49,8 @@ Install and enable the extension. On the next game start look in the debug log f
 
 ### [Unreleased]
 
+- Added
+  - State of Protected UI Mode in the `Game Data` section of the report.
 - Fixed
   - On the native Linux build of 8.00 the report is written as plain `[General]` lines, no longer as `=ERROR=` lines
 
