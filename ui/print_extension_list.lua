@@ -18,12 +18,12 @@ for _, declaration in ipairs({
   pcall(ffi.cdef, declaration)
 end
 
-local ENGINE_ACCESS = "1.01"
+local ENGINE_ACCESS = "1.03"
 -- ui/engine_access.lua, listed before this file in ui.xml
 local EA = __ENGINE_ACCESS and __ENGINE_ACCESS[ENGINE_ACCESS]
 
 -- Engine logger locator, kept identical to lua_log_api so both share the __LUA_LOG_API_ENGINE record.
-local RECORD_VERSION = 2
+local RECORD_VERSION = 3
 local CATEGORY, CATEGORY_VERBOSE = "UI", "UI_Verbose"
 -- namesAt only accepts a table whose entry 0 is "General"
 local CATEGORY_GENERAL = 0
@@ -84,7 +84,35 @@ local FORMATS = {
     ---@return integer, integer
     namesRange = function(_, core) return core - 0x1000, core end,
   },
+  -- 8.00: the same wrapper in another order, the category names behind a getter of their own
+  elf800 = {
+    ---@type (integer|false)[]
+    wrapper = { 0x48, 0x81, 0xec, 0xd8, 0x00, 0x00, 0x00, 0x48, 0x89, 0x74, 0x24, 0x28, 0x48, 0x89, 0x54, 0x24, 0x30,
+      0x48, 0x89, 0x4c, 0x24, 0x38, 0x4c, 0x89, 0x44, 0x24, 0x40, 0x4c, 0x89, 0x4c, 0x24, 0x48, 0x84, 0xc0, 0x74, false,
+      0x0f, 0x29, 0x44, 0x24, 0x50, 0x0f, 0x29, 0x4c, 0x24, 0x60, 0x0f, 0x29, 0x54, 0x24, 0x70,
+      0x0f, 0x29, 0x9c, 0x24, 0x80, 0x00, 0x00, 0x00, 0x0f, 0x29, 0xa4, 0x24, 0x90, 0x00, 0x00, 0x00,
+      0x0f, 0x29, 0xac, 0x24, 0xa0, 0x00, 0x00, 0x00, 0x0f, 0x29, 0xb4, 0x24, 0xb0, 0x00, 0x00, 0x00,
+      0x0f, 0x29, 0xbc, 0x24, 0xc0, 0x00, 0x00, 0x00,
+      0x48, 0x83, 0x3d, false, false, false, false, 0x00, 0x74, false,
+      0x48, 0x8d, 0x84, 0x24, 0xe0, 0x00, 0x00, 0x00, 0x48, 0x89, 0xfe, 0x45, 0x31, 0xc9, 0x31, 0xc9,
+      0x48, 0x89, 0x44, 0x24, 0x10, 0x41, 0xb8, 0x02, 0x00, 0x00, 0x00, 0x48, 0x8d, 0x44, 0x24, 0x20,
+      0x48, 0x8b, 0x3d, false, false, false, false, 0x48, 0x8d, 0x54, 0x24, 0x08,
+      0xc7, 0x44, 0x24, 0x08, 0x08, 0x00, 0x00, 0x00, 0xc7, 0x44, 0x24, 0x0c, 0x30, 0x00, 0x00, 0x00,
+      0x48, 0x89, 0x44, 0x24, 0x18, 0xe8, false, false, false, false },
+    loggerRefs = { { 0x5e, 0x63 }, { 0x88, 0x8c } },
+    coreRef = { 0xa7, 0xab },
+    -- cmp edi,last category; jbe; ret; movsxd rdi,edi; mov rax,[rdi*8+category names]; ret
+    ---@type (integer|false)[]
+    names = { 0x83, 0xff, false, 0x76, 0x06, 0xc3, 0x0f, 0x1f, 0x44, 0x00, 0x00, 0x48, 0x63, 0xff,
+      0x48, 0x8b, 0x04, 0xfd, false, false, false, false, 0xc3 },
+    -- an absolute 32-bit address
+    namesAddress = 18,
+    namesCount = function(p) return p[2] + 1 end,
+    ---@return integer, integer
+    namesRange = function(_, core) return core - 0x1000, core end,
+  },
 }
+local LAYOUTS = { pe = { FORMATS.pe }, elf = { FORMATS.elf, FORMATS.elf800 } }
 
 -- nil: not located yet, false: unavailable, table: located
 ---@type table|false|nil
@@ -93,9 +121,8 @@ local va = ffi.new("const char*[1]")
 -- SysV va_list with every variadic argument in the overflow area
 local sysv = ffi.new("struct { uint32_t gp, fp; const char** overflow; void* save; }[1]")
 
--- logger global and core function RVAs when rva is the error wrapper, or nil
-local function wrapperAt(img, rva)
-  local f = FORMATS[img.format]
+-- logger global and core function RVAs when rva is the error wrapper of layout f, or nil
+local function wrapperOf(f, img, rva)
   if not EA.inRange(img.text, rva, #f.wrapper) or not img.isStart(rva) then return nil end
   if not EA.match(img.base + rva, f.wrapper) then return nil end
   local logger
@@ -110,16 +137,28 @@ local function wrapperAt(img, rva)
   return logger, core
 end
 
+-- the same over the layouts of the format, and the layout that matched
+local function wrapperAt(img, rva)
+  for _, f in ipairs(LAYOUTS[img.format]) do
+    local logger, core = wrapperOf(f, img, rva)
+    if logger then return logger, core, f end
+  end
+end
+
 -- the category names table at o: its RVA and the indexes of CATEGORY and CATEGORY_VERBOSE (nil if absent), or nil
-local function namesAt(img, o)
-  local f = FORMATS[img.format]
+local function namesAt(f, img, o)
   if not EA.inRange(img.text, o, 0x80) or not EA.match(img.base + o, f.names) then return nil end
   local count = f.namesCount(img.base + o)
   if not count or count == 0 then return nil end
-  local tableRva = EA.rel(img, o, f.namesRef)
+  local imageBase = ffi.cast("uintptr_t", img.base)
+  local tableRva
+  if f.namesAddress then
+    tableRva = EA.u32(img.base + o + f.namesAddress) - tonumber(imageBase)
+  else
+    tableRva = EA.rel(img, o, f.namesRef)
+  end
   if not EA.rangeOf(img.rdata, tableRva, count * 8) then return nil end
   local entries = ffi.cast("uint64_t*", img.base + tableRva)
-  local imageBase = ffi.cast("uintptr_t", img.base)
   local index, verbose
   for i = 0, count - 1 do
     local name = EA.cString(img, tonumber(entries[i] - imageBase), 64)
@@ -131,12 +170,12 @@ local function namesAt(img, o)
 end
 
 local function search(img)
-  local f, b = FORMATS[img.format], img.base
-  local wrapper, logger, core
+  local b = img.base
+  local wrapper, logger, core, f
   for o = img.anchor, img.anchor + 0x200 do
     if EA.inRange(img.text, o, 5) and b[o] == 0xe8 then
       local t = o + 5 + EA.i32(b + o + 1)
-      logger, core = wrapperAt(img, t)
+      logger, core, f = wrapperAt(img, t)
       if logger then
         wrapper = t
         break
@@ -149,7 +188,7 @@ local function search(img)
   local n1, n2 = f.names[1], f.names[2]
   for o = from, to do
     if b[o] == n1 and b[o + 1] == n2 then
-      local tableRva, index, verbose = namesAt(img, o)
+      local tableRva, index, verbose = namesAt(f, img, o)
       if tableRva then
         return { found = true, wrapper = wrapper, logger = logger, core = core, names = o, category = index, verbose = verbose }
       end
@@ -159,9 +198,9 @@ local function search(img)
 end
 
 local function verifyCached(img, c)
-  local logger, core = wrapperAt(img, c.wrapper)
-  if logger ~= c.logger or core ~= c.core then return false end
-  local _, index, verbose = namesAt(img, c.names)
+  local logger, core, f = wrapperAt(img, c.wrapper)
+  if not logger or logger ~= c.logger or core ~= c.core then return false end
+  local _, index, verbose = namesAt(f, img, c.names)
   return index == c.category and verbose == c.verbose
 end
 

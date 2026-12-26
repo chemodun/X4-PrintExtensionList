@@ -6,7 +6,7 @@
 local ffi = require("ffi")
 local C = ffi.C
 
-local VERSION = "1.01"
+local VERSION = "1.03"
 -- whole number for the record: uidata returns a numeric string as a number
 local VERSION_NUMBER = math.floor(tonumber(VERSION) * 100 + 0.5)
 local P = ffi.typeof("uint8_t*")
@@ -73,6 +73,95 @@ function M.cString(img, rva, max)
   end
   if n == 0 or n == max then return nil end
   return ffi.string(b + rva, n)
+end
+
+local function ptrAt(p) return ffi.cast("uint8_t**", p)[0] end
+
+-- MSVC: buffer or pointer, size +0x10, capacity +0x18
+local function msvcString(p)
+  local size, cap = u64(p + 0x10), u64(p + 0x18)
+  if size > 1024 or cap < size or cap < 15 or cap > 0x10000 then return nil end
+  return ffi.string(cap > 15 and ptrAt(p) or p, size)
+end
+
+-- libstdc++: pointer, size +8, buffer or capacity +0x10
+local function gnuString(p)
+  local size, data = u64(p + 8), ptrAt(p)
+  if size > 1024 or data == nil then return nil end
+  if data == p + 0x10 then
+    if size > 15 then return nil end
+  else
+    local cap = u64(p + 0x10)
+    if cap < size or cap < 15 or cap > 0x10000 then return nil end
+  end
+  return ffi.string(data, size)
+end
+
+-- The build's std::string at p (a uint8_t*): its text up to 1024 bytes, or nil when it does not look like one.
+-- Reads the string object and its text, so p must be a readable object.
+function M.stdString(p)
+  if ffi.os == "Windows" then return msvcString(p) end
+  return gnuString(p)
+end
+
+-- the last component of an Itanium mangled type name: N1U6PlayerE -> Player, 6Player -> Player
+local function itaniumName(mangled)
+  local s, last = mangled, nil
+  if s:sub(1, 1) == "N" then s = s:sub(2) end
+  while true do
+    local len, rest = s:match("^(%d+)(.*)$")
+    if not len then break end
+    len = tonumber(len)
+    if len == 0 or #rest < len then return nil end
+    last, s = rest:sub(1, len), rest:sub(len + 1)
+  end
+  if mangled:sub(1, 1) == "N" and s ~= "E" then return nil end
+  return last
+end
+
+-- MSVC complete object locator: signature 1 at +0, type descriptor RVA +0x0c, its own RVA +0x14; name at +0x10
+local function msvcClass(img, vtable)
+  local locator = tonumber(ffi.cast("uintptr_t", ptrAt(img.base + vtable - 8)) - ffi.cast("uintptr_t", img.base))
+  if not M.rangeOf(img.rdata, locator, 0x18) then return nil end
+  local col = img.base + locator
+  local typeRva = u32(col + 0x0c)
+  if u32(col) ~= 1 or u32(col + 0x14) ~= locator then return nil end
+  if not (M.rangeOf(img.data, typeRva, 0x90) or M.rangeOf(img.rdata, typeRva, 0x90)) then return nil end
+  local mangled = M.cString(img, typeRva + 0x10, 256)
+  if not mangled then
+    -- a type descriptor in writable data
+    local r = M.rangeOf(img.data, typeRva + 0x10, 1)
+    if not r then return nil end
+    local text, n = img.base + typeRva + 0x10, 0
+    while n < 256 and typeRva + 0x10 + n < r.to and text[n] >= 0x20 and text[n] <= 0x7e do n = n + 1 end
+    if n == 0 or n == 256 or text[n] ~= 0 then return nil end
+    mangled = ffi.string(text, n)
+  end
+  return mangled:match("^%.%?A[VU]([%w_]+)@"), mangled
+end
+
+-- Itanium: type_info pointer at vtable -8, its name pointer at +8
+local function itaniumClass(img, vtable)
+  local info = tonumber(ffi.cast("uintptr_t", ptrAt(img.base + vtable - 8)) - ffi.cast("uintptr_t", img.base))
+  if not M.rangeOf(img.rdata, info, 0x10) then return nil end
+  local nameRva = tonumber(ffi.cast("uintptr_t", ptrAt(img.base + info + 8)) - ffi.cast("uintptr_t", img.base))
+  local mangled = M.cString(img, nameRva, 256)
+  if not mangled then return nil end
+  return itaniumName(mangled), mangled
+end
+
+-- The class a vtable (RVA) names through the image's RTTI, without namespaces, and the type name as the compiler
+-- stored it (MSVC ".?AVPlayer@U@@", Itanium "N1U6PlayerE"); nil when it is no vtable with type information.
+function M.vtableClass(img, vtable)
+  if not M.rangeOf(img.rdata, vtable - 8, 16) then return nil end
+  if img.format == "pe" then return msvcClass(img, vtable) end
+  return itaniumClass(img, vtable)
+end
+
+-- As vtableClass, for the vtable an object starts with. Reads the object's first word, so object (a uint8_t*) must
+-- be readable.
+function M.classOf(img, object)
+  return M.vtableClass(img, tonumber(ffi.cast("uintptr_t", ptrAt(object)) - ffi.cast("uintptr_t", img.base)))
 end
 
 -- the first of the named exports the Lua state has declared; never cdef'd here
@@ -154,6 +243,11 @@ local function mapPe(anchor)
     end
     return false
   end
+  img.eachStart = function(fn)
+    for k = 0, count - 1 do
+      if fn(u32(base + pdata + k * 12)) then return end
+    end
+  end
   return img
 end
 
@@ -170,6 +264,22 @@ local function buildId(p, size)
   end
 end
 
+-- the code between .init and .fini, for a build that keeps its constants in the executable segment; nil when the dynamic
+-- section names neither
+local function codeRange(base, dynamic)
+  local from, to
+  for n = 0, math.floor(dynamic.fsize / 16) - 1 do
+    local entry = base + (dynamic.va - ELF_BASE) + n * 16
+    local tag = u64(entry)
+    if tag == 0 then break end
+    -- DT_INIT, DT_FINI
+    if tag == 12 then from = u64(entry + 8) - ELF_BASE end
+    if tag == 13 then to = u64(entry + 8) - ELF_BASE end
+  end
+  if not from or not to then return nil end
+  return { from = from, to = to }
+end
+
 local function mapElf(anchor)
   local a = tonumber(anchor)
   if a < ELF_BASE or a >= 0x100000000 then return nil, "position-independent build" end
@@ -183,7 +293,7 @@ local function mapElf(anchor)
   if phsize ~= 56 or phoff + phnum * 56 > 0x1000 then
     return nil, "program headers not found (offset " .. phoff .. ", size " .. phsize .. ", count " .. phnum .. ")"
   end
-  local loads, notes, eh, headerVa = {}, {}, nil, nil
+  local loads, notes, eh, relro, dynamic, headerVa = {}, {}, nil, nil, nil, nil
   for i = 0, phnum - 1 do
     local h = base + phoff + i * 56
     local kind = u32(h)
@@ -191,10 +301,14 @@ local function mapElf(anchor)
     if kind == 1 then
       loads[#loads + 1] = s
       if s.offset == 0 then headerVa = s.va end
+    elseif kind == 2 then
+      dynamic = s
     elseif kind == 4 then
       notes[#notes + 1] = s
     elseif kind == 0x6474e550 then
       eh = s
+    elseif kind == 0x6474e552 then
+      relro = s
     end
   end
   if headerVa ~= ELF_BASE then return nil, "ELF header not loaded" end
@@ -220,10 +334,27 @@ local function mapElf(anchor)
   for _, s in ipairs(loads) do
     local from = s.va - ELF_BASE
     if s.flags % 2 == 1 then
-      if img.anchor >= from and img.anchor < from + s.fsize then img.text = { from = from, to = from + s.fsize } end
-    else
+      local code = { from = from, to = from + s.fsize }
+      if eh.va >= s.va and eh.va < s.va + s.fsize then
+        local inner = dynamic and loaded(dynamic) and codeRange(base, dynamic)
+        if not inner or inner.from < from or inner.to <= inner.from or inner.to > eh.va - ELF_BASE then
+          return nil, "code and constants not told apart"
+        end
+        img.rdata[#img.rdata + 1] = { from = from, to = inner.from }
+        img.rdata[#img.rdata + 1] = { from = inner.to, to = from + s.fsize }
+        code = inner
+      end
+      if M.inRange(code, img.anchor, 1) then img.text = code end
+    elseif math.floor(s.flags / 2) % 2 == 0 then
       img.rdata[#img.rdata + 1] = { from = from, to = from + s.fsize }
-      if math.floor(s.flags / 2) % 2 == 1 then img.data[#img.data + 1] = { from = from, to = from + s.msize } end
+    else
+      -- a writable segment starts with the part made read-only after relocation (RELRO: vtables, type information)
+      local split = from
+      if relro and relro.va == s.va and relro.msize <= s.fsize then
+        split = from + relro.msize
+        img.rdata[#img.rdata + 1] = { from = from, to = split }
+      end
+      img.data[#img.data + 1] = { from = split, to = from + s.msize }
     end
   end
   if not img.text then return nil, "anchor outside the executable" end
@@ -244,11 +375,17 @@ local function mapElf(anchor)
     end
     return false
   end
+  img.eachStart = function(fn)
+    for k = 0, count - 1 do
+      if fn(hdrRva + starts[k * 2]) then return end
+    end
+  end
   return img
 end
 
 -- The executable around anchor: base, format "pe" / "elf", id (what a cached result is tied to), RVA ranges text,
--- rdata (constant data), data (writable, uninitialised part included), anchor RVA, isStart(rva). Or nil, reason.
+-- rdata (constant data), data (writable, uninitialised part included), anchor RVA, isStart(rva), eachStart(fn) (each
+-- function start RVA in address order, until fn returns true). Or nil, reason.
 function M.mapImage(anchor)
   local why = M.unsupported()
   if why then return nil, why end

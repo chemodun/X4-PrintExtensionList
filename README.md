@@ -46,6 +46,11 @@ Install and enable the extension. On the next game start look in the debug log f
 
 ## Changelog
 
+### [Unreleased]
+
+- Fixed
+  - On the native Linux build of 8.00 the report is written as plain `[General]` lines, no longer as `=ERROR=` lines
+
 ### [1.03] - 2026-11-17
 
 - Added
