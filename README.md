@@ -47,7 +47,7 @@ Install and enable the extension. On the next game start look in the debug log f
 
 ## Changelog
 
-### [Unreleased]
+### [1.04] - 2026-12-27
 
 - Added
   - State of Protected UI Mode in the `Game Data` section of the report.
